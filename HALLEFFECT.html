@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Hall-effect RPM + Ammeter Monitor</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, Arial; margin: 16px; background: #f7fafc; color:#0f172a; }
+    .card { background: white; border-radius: 12px; box-shadow: 0 6px 18px rgba(2,6,23,0.08); padding: 16px; margin-bottom: 12px; }
+    header { display:flex; align-items:center; gap:12px; margin-bottom:12px; }
+    button { padding:8px 12px; border-radius:8px; border: none; cursor:pointer; background:#2563eb; color:white; }
+    button.secondary { background:#e2e8f0; color:#0f172a; }
+    #values { display:flex; gap: 18px; }
+    .value { min-width:140px; }
+    .value h3 { margin:0; font-size: 18px; color:#0f172a; }
+    .value span { font-weight:700; font-size: 28px; display:block; margin-top:6px; }
+    canvas { max-width:100%; }
+    footer { font-size: 12px; color: #475569; margin-top:8px; }
+    #log { max-height: 120px; overflow:auto; font-family: monospace; font-size:12px; background:#0f172a; color:#e6eef8; padding:8px; border-radius:8px; margin-top:8px;}
+  </style>
+
+  <!-- Chart.js CDN -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+</head>
+<body>
+  <header>
+    <h1>Hall-effect RPM + Ammeter Monitor</h1>
+  </header>
+
+  <div class="card">
+    <div style="display:flex; gap:12px; align-items:center; margin-bottom:12px;">
+      <button id="connectBtn">Connect to Arduino</button>
+      <button id="disconnectBtn" class="secondary" disabled>Disconnect</button>
+      <button id="zeroBtn" class="secondary" title="Sends a 'zero' command (if Arduino supports it)">Send Cal Command</button>
+      <div style="margin-left:auto; color:#475569">Serial status: <span id="status">Disconnected</span></div>
+    </div>
+
+    <div id="values">
+      <div class="value card" style="padding:12px;">
+        <h3>RPM</h3>
+        <span id="rpm">—</span>
+      </div>
+      <div class="value card" style="padding:12px;">
+        <h3>Current (mA)</h3>
+        <span id="current">—</span>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top:12px;">
+      <canvas id="chart" height="120"></canvas>
+    </div>
+
+    <div class="card">
+      <strong>Raw log</strong>
+      <div id="log"></div>
+    </div>
+
+    <footer>Tip: Use Chrome/Edge. If you get no incoming lines, check your Arduino serial baud (must be 115200) and wiring.</footer>
+  </div>
+
+<script>
+let port;
+let reader;
+let inputDone;
+let keepReading = false;
+const textDecoder = new TextDecoder();
+
+const connectBtn = document.getElementById('connectBtn');
+const disconnectBtn = document.getElementById('disconnectBtn');
+const zeroBtn = document.getElementById('zeroBtn');
+const statusEl = document.getElementById('status');
+const rpmEl = document.getElementById('rpm');
+const currentEl = document.getElementById('current');
+const logEl = document.getElementById('log');
+
+// Chart setup (stores last 60 samples)
+const maxSamples = 60;
+const labels = Array.from({length: maxSamples}, (_, i) => '');
+const rpmData = Array(maxSamples).fill(null);
+const currentData = Array(maxSamples).fill(null);
+
+const ctx = document.getElementById('chart').getContext('2d');
+const chart = new Chart(ctx, {
+  type: 'line',
+  data: {
+    labels: labels,
+    datasets: [
+      { label: 'RPM', data: rpmData, yAxisID: 'y', tension:0.2, fill:false },
+      { label: 'Current (mA)', data: currentData, yAxisID: 'y1', tension:0.2, fill:false },
+    ]
+  },
+  options: {
+    animation:false,
+    responsive:true,
+    scales: {
+      x: { display:false },
+      y: { type:'linear', position:'left', title: {display:true, text:'RPM'} },
+      y1: { type:'linear', position:'right', grid: { drawOnChartArea:false }, title: {display:true, text:'mA'} }
+    }
+  }
+});
+
+function addLog(s) {
+  const t = new Date().toLocaleTimeString();
+  logEl.innerText = `${t}  ${s}\n` + logEl.innerText;
+}
+
+// rotate arrays and push new values
+function pushSample(rpm, current_mA) {
+  rpmData.push(rpm); rpmData.shift();
+  currentData.push(current_mA); currentData.shift();
+  labels.push(''); labels.shift();
+  chart.update('none');
+}
+
+async function connect() {
+  try {
+    port = await navigator.serial.requestPort();
+    await port.open({ baudRate: 115200 });
+    statusEl.innerText = 'Connected';
+    connectBtn.disabled = true;
+    disconnectBtn.disabled = false;
+    keepReading = true;
+    readLoop();
+    addLog('Port opened');
+  } catch (err) {
+    console.error(err);
+    addLog('Connection error: ' + err);
+    statusEl.innerText = 'Error';
+  }
+}
+
+async function disconnect() {
+  keepReading = false;
+  if (reader) {
+    try { await reader.cancel(); } catch(e) {}
+    reader = null;
+  }
+  if (port) {
+    try { await port.close(); } catch(e) {}
+    addLog('Port closed');
+    port = null;
+  }
+  statusEl.innerText = 'Disconnected';
+  connectBtn.disabled = false;
+  disconnectBtn.disabled = true;
+}
+
+connectBtn.addEventListener('click', connect);
+disconnectBtn.addEventListener('click', disconnect);
+
+// Optional: send a simple character to Arduino (if sketch extended to handle commands)
+zeroBtn.addEventListener('click', async () => {
+  if (!port) return;
+  try {
+    const writer = port.writable.getWriter();
+    // example: send 'Z' for zeroing/calibration; change if Arduino expects other command
+    const data = new TextEncoder().encode('Z\n');
+    await writer.write(data);
+    writer.releaseLock();
+    addLog('Sent calibration command: Z');
+  } catch (err) {
+    addLog('Write error: ' + err);
+  }
+});
+
+async function readLoop() {
+  while (port.readable && keepReading) {
+    reader = port.readable.getReader();
+    try {
+      let buf = '';
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value) {
+          const chunk = textDecoder.decode(value);
+          buf += chunk;
+          // split on newlines
+          let lines = buf.split(/\r?\n/);
+          buf = lines.pop(); // last partial
+          for (let line of lines) {
+            line = line.trim();
+            if (!line) continue;
+            handleLine(line);
+          }
+        }
+      }
+    } catch (err) {
+      console.error('Read error', err);
+      addLog('Read error: ' + err);
+    } finally {
+      if (reader) {
+        try { reader.releaseLock(); } catch(e) {}
+        reader = null;
+      }
+    }
+  }
+}
+
+function handleLine(line) {
+  // Expect CSV: RPM,Current_mA
+  // Example: "1234,56.7"
+  addLog(line);
+  const parts = line.split(',');
+  if (parts.length >= 2) {
+    const rpm = parseFloat(parts[0].replace(/[^\d\.\-]/g,'')) || 0;
+    const current_mA = parseFloat(parts[1].replace(/[^\d\.\-]/g,'')) || 0;
+    rpmEl.innerText = Math.round(rpm);
+    currentEl.innerText = current_mA.toFixed(1);
+    pushSample(rpm, current_mA);
+  } else {
+    // Unexpected format - show in log
+    addLog('Unrecognized: ' + line);
+  }
+}
+
+// If the browser doesn't support Web Serial
+if (!('serial' in navigator)) {
+  addLog('Warning: Web Serial API not supported in this browser. Use Chrome/Edge with experimental features enabled if needed.');
+  connectBtn.disabled = true;
+}
+</script>
+</body>
+</html>
